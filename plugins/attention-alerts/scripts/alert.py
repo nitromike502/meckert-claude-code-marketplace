@@ -42,10 +42,26 @@ import wave
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DATA_DIR = Path(
-    os.environ.get("CLAUDE_PLUGIN_DATA")
-    or Path.home() / ".claude" / "plugins" / "data" / "attention-alerts"
-)
+
+
+def _data_dir() -> Path:
+    """CLAUDE_PLUGIN_DATA when run as a hook. When an agent runs scripts/say from Bash,
+    that variable isn't set, so derive the same directory from the install path
+    (~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/scripts ->
+    ~/.claude/plugins/data/<plugin>-<marketplace>) to share config, cache and queue."""
+    env = os.environ.get("CLAUDE_PLUGIN_DATA")
+    if env:
+        return Path(env)
+    parts = SCRIPT_DIR.parts
+    if "cache" in parts:
+        i = len(parts) - 1 - parts[::-1].index("cache")
+        if len(parts) > i + 3 and parts[i - 1] == "plugins":
+            marketplace, plugin = parts[i + 1], parts[i + 2]
+            return Path(*parts[:i]) / "data" / f"{plugin}-{marketplace}"
+    return Path.home() / ".claude" / "plugins" / "data" / "attention-alerts-local-marketplace"
+
+
+DATA_DIR = _data_dir()
 CONFIG_PATH = DATA_DIR / "config.json"
 CACHE_DIR = DATA_DIR / "cache"
 QUEUE_DIR = DATA_DIR / "queue"
