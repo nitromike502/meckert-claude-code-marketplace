@@ -7,6 +7,11 @@
 # ///
 """attention-alerts hook: Windows toast + spoken announcement from WSL.
 
+Also a CLI for agents (the `speak` skill, via scripts/say):
+    alert.py --say "Tests pass and the branch is pushed."
+speaks "{project}. {message}" through the same voice, names and queue, and
+returns immediately while playback continues in the background.
+
 Reads a Claude Code hook payload (Stop / Notification) on stdin and:
   1. raises a Windows toast (scripts/toast.ps1), fire-and-forget;
   2. enqueues a spoken "{project} stopped" / "{project} waiting for response";
@@ -53,7 +58,13 @@ DEFAULT_CONFIG: dict = {
     "phrases": {
         "stop": "{project} stopped",
         "waiting": "{project} waiting for response",
+        # Messages spoken by an agent through the `speak` skill.
+        "say": "{project}. {message}",
     },
+    # Longer --say messages are cut at the last sentence that fits.
+    "say_max_chars": 1200,
+    # Agent messages are one-off; their cached audio is pruned after this many hours.
+    "say_cache_hours": 48,
     # Notification types that are announced as "waiting for response".
     "waiting_types": ["permission_prompt", "elicitation_dialog", "agent_needs_input"],
     # Notification types that raise a toast (matches the old notify-windows.sh).
@@ -242,12 +253,13 @@ def pad(wav_bytes: bytes, lead_in_ms: int, tail_ms: int) -> bytes:
         return wav_bytes
 
 
-def synthesize(text: str, voice: str, speed: float, lead_in_ms: int = 750, tail_ms: int = 300) -> Path | None:
+def synthesize(text: str, voice: str, speed: float, lead_in_ms: int = 750, tail_ms: int = 300,
+               prefix: str = "") -> Path | None:
     # A closing period makes the voice finish the last word ("stopped", not "stop").
     if text and text[-1] not in ".!?":
         text += "."
     key = hashlib.sha1(f"{voice}|{speed:.2f}|{lead_in_ms}|{tail_ms}|{text}".encode()).hexdigest()
-    wav = CACHE_DIR / f"{key}.wav"
+    wav = CACHE_DIR / f"{prefix}{key}.wav"
     if wav.exists() and wav.stat().st_size > 0:
         log(f"cache hit: {text!r}")
         return wav
@@ -424,12 +436,101 @@ def drain(cfg: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Agent speech (--say)
+# --------------------------------------------------------------------------- #
+def speech_muted() -> bool:
+    return (
+        not option("speech_enabled", True)
+        or MUTE_PATH.exists()
+        or os.environ.get("CLAUDE_TTS_MUTE") == "1"
+    )
+
+
+def clip_message(message: str, limit: int) -> str:
+    message = " ".join(message.split())
+    if len(message) <= limit:
+        return message
+    cut = message[:limit]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    return cut[: end + 1] if end > limit // 3 else cut.rsplit(" ", 1)[0] + "."
+
+
+def prune_say_cache(hours: float) -> None:
+    cutoff = time.time() - hours * 3600
+    try:
+        for f in CACHE_DIR.glob("say-*.wav"):
+            if f.stat().st_mtime < cutoff:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def detach_and_drain(cfg: dict) -> None:
+    """Return to the caller now; keep draining the queue in a background child."""
+    sys.stdout.flush()
+    try:
+        if os.fork() > 0:
+            return
+    except OSError:
+        drain(cfg)
+        return
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    try:
+        drain(cfg)
+    except Exception as e:  # noqa: BLE001
+        log(f"background drain failed: {type(e).__name__}: {e}")
+    os._exit(0)
+
+
+def say(message: str, cwd: str, cfg: dict) -> None:
+    message = clip_message(message, int(cfg.get("say_max_chars", 1200)))
+    if not message:
+        print("Nothing to say.")
+        return
+    if speech_muted():
+        print("Speech is muted; nothing was spoken.")
+        return
+    root = repo_root(cwd)
+    project = generated_name(root)
+    names = {**(cfg.get("aliases") or {}), **(cfg.get("names") or {})}
+    spoken = spoken_name(cwd, root, project, names)
+    text = cfg["phrases"].get("say", "{project}. {message}").format(project=spoken, message=message)
+
+    voice = option("voice", "en-US-Chirp3-HD-Leda")
+    speed = min(2.0, max(0.25, option("speed", 1.35)))
+    lead_in = int(cfg.get("lead_in_ms", 750))
+    wav = synthesize(text, voice, speed, lead_in, int(cfg.get("tail_ms", 300)), prefix="say-")
+    prune_say_cache(float(cfg.get("say_cache_hours", 48)))
+    enqueue({
+        "t": time.time(),
+        "text": text,
+        "wav": str(wav) if wav else None,
+        "ding": None,
+        "sapi_rate": max(-10, min(10, round((speed - 1.0) * 10))),
+        "lead_in_ms": lead_in,
+    })
+    log(f"say queued: {text!r}")
+    print(f"Queued for speech: {text}" + ("" if wav else " (Windows fallback voice)"))
+    detach_and_drain(cfg)
+
+
+# --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--waiting", action="store_true", help="Force a 'waiting' announcement (PreToolUse use)")
+    parser.add_argument("--say", action="store_true", help="Speak MESSAGE (agent use); returns immediately")
+    parser.add_argument("message", nargs="*", help="Text to speak with --say")
+    parser.add_argument("--cwd", default=None, help="Project directory for --say (default: current directory)")
     args = parser.parse_args()
+
+    if args.say:
+        say(" ".join(args.message), args.cwd or os.getcwd(), load_config())
+        return
 
     raw = sys.stdin.read() if not sys.stdin.isatty() else "{}"
     try:
@@ -473,13 +574,7 @@ def main() -> None:
             body = message or "Claude Code needs your attention."
         show_toast(f"{title} ({project})", body)
 
-    if not kind:
-        return
-    if (
-        not option("speech_enabled", True)
-        or MUTE_PATH.exists()
-        or os.environ.get("CLAUDE_TTS_MUTE") == "1"
-    ):
+    if not kind or speech_muted():
         return
 
     voice = option("voice", "en-US-Chirp3-HD-Leda")

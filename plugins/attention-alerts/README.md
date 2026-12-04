@@ -9,6 +9,7 @@ Windows toast notifications plus spoken announcements for Claude Code sessions r
 
 - [What gets announced](#what-gets-announced)
 - [Spoken names](#spoken-names)
+- [Agent speech: the `speak` skill](#agent-speech-the-speak-skill)
 - [Settings](#settings)
 - [Muting](#muting)
 - [Requirements](#requirements)
@@ -70,6 +71,52 @@ Tips:
 - **Changes apply on the next announcement.** `config.json` is read on every event. The first time a new phrase is spoken it's synthesized once (one Google API call), then cached.
 - **The older `aliases` key still works.** It's an earlier name for the same map, keyed by generated name; `names` wins if both list the same key.
 
+## Agent speech: the `speak` skill
+
+The plugin also includes a `speak` skill, which lets the agent talk back when you ask it to, for example "tell me when done" or "tell me a summary". It stays silent otherwise.
+
+### Triggers
+
+| You say | What happens |
+|---|---|
+| "tell me when done", "tell me when you're finished", "let me know out loud", "announce when finished" | When this task ends, the agent says it's done and the outcome in one sentence |
+| "tell me a summary", "read me the summary" | When this task ends, the agent speaks a 1–2 sentence summary |
+| "read me the full summary", "give me the details out loud" | A longer spoken summary, up to a short paragraph |
+| "from now on, tell me when you're done", "always tell me a summary" | Sticky: the agent speaks at the end of every task for the rest of the session, until you say "stop talking" or similar |
+
+Spoken messages start with the project's spoken name ("Duke API. Done. All tests pass."). They use the same voice, speed and `names` map as the announcements, go through the same queue (so they never overlap other sessions), and respect every mute setting. The usual "{project} stopped" still follows when the turn ends.
+
+The agent writes for the ear: no code, file paths, or symbols. The full detail stays in the chat reply as usual.
+
+### The `say` command
+
+The skill runs `scripts/say`, which you can also use yourself:
+
+```bash
+~/.claude/plugins/cache/local-marketplace/attention-alerts/<version>/scripts/say "Deploy finished."
+```
+
+- It speaks "{project}. {message}", where the project comes from the current directory. Use `--cwd <dir>` to choose another.
+- It returns as soon as the audio is ready (synthesis takes about 1–2 s) and plays in the background.
+- Messages longer than `say_max_chars` are cut at the last full sentence that fits.
+- Their audio is cached as `cache/say-*.wav` and pruned after `say_cache_hours`.
+
+### Permission rule
+
+So that the agent can speak without a permission prompt (which would itself trigger "waiting for response"), allow the script in `~/.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(/home/<you>/.claude/plugins/cache/local-marketplace/attention-alerts/*/scripts/say *)"
+    ]
+  }
+}
+```
+
+The `*` in the version position keeps the rule working across plugin updates.
+
 ## Settings
 
 ### Plugin options (`/plugin`)
@@ -92,7 +139,9 @@ Everything else lives in `config.json` in the plugin's data directory (see [File
 
 ```json
 {
-  "phrases": { "stop": "{project} stopped", "waiting": "{project} waiting for response" },
+  "phrases": { "stop": "{project} stopped", "waiting": "{project} waiting for response", "say": "{project}. {message}" },
+  "say_max_chars": 1200,
+  "say_cache_hours": 48,
   "names": {},
   "waiting_types": ["permission_prompt", "elicitation_dialog", "agent_needs_input"],
   "toast_types": ["permission_prompt", "idle_prompt", "elicitation_dialog", "elicitation_complete", "elicitation_response", "agent_needs_input"],
@@ -110,7 +159,9 @@ Everything else lives in `config.json` in the plugin's data directory (see [File
 
 | Key | What it does |
 |---|---|
-| `phrases` | The two spoken templates. `{project}` is replaced by the spoken name. A closing period is added automatically so the voice finishes the last word |
+| `phrases` | The spoken templates: `stop`, `waiting`, and `say` (agent messages, `{project}. {message}`). `{project}` is replaced by the spoken name. A closing period is added automatically so the voice finishes the last word |
+| `say_max_chars` | Maximum length of an agent message (default 1200). Longer ones are cut at the last full sentence |
+| `say_cache_hours` | Hours to keep cached agent-message audio (default 48) |
 | `names` | Spoken-name overrides; see [Spoken names](#spoken-names) |
 | `waiting_types` | Notification types spoken as "waiting for response" |
 | `toast_types` | Notification types that raise a toast |
@@ -176,6 +227,8 @@ Every failure path logs to `alert.log` and exits 0, so a broken alert can never 
 | `scripts/alert.py` | Everything described in [How it works](#how-it-works) |
 | `scripts/toast.ps1` | Windows toast |
 | `scripts/play.ps1` | Backup player and SAPI fallback |
+| `scripts/say` | Speak a message (used by the `speak` skill) |
+| `skills/speak/SKILL.md` | When and how the agent speaks |
 
 **Data directory**, kept across plugin updates: `~/.claude/plugins/data/<plugin-id>/`. To find it, run `ls -d ~/.claude/plugins/data/*attention*`.
 
@@ -197,6 +250,7 @@ Every failure path logs to `alert.log` and exits 0, so a broken alert can never 
 | The start of a phrase is cut off, or a short phrase disappears (Bluetooth) | Raise `lead_in_ms`, e.g. to 1000–1500 |
 | The last word is clipped | Raise `tail_ms` |
 | Wrong project name | Add an entry to `names` |
+| The agent doesn't speak when asked | Ask with one of the trigger phrases. If you get a permission prompt instead, add the [permission rule](#permission-rule) |
 | A notification type isn't announced | Set `debug_payloads: true`, trigger it, find its `notification_type` in `alert.log`, and add it to `waiting_types` |
 
 **Manual test**, from the plugin directory:

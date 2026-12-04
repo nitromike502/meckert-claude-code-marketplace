@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Speak a message through attention-alerts (used by the `speak` skill).
+#   say "Tests pass and the branch is pushed."
+# Queues the message and returns immediately; playback continues in the background.
+exec uv run --quiet --script "$(dirname "$(readlink -f "$0")")/alert.py" --say "$@"

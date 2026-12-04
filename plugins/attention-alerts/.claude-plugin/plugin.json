@@ -1,6 +1,6 @@
 {
   "name": "attention-alerts",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Windows toast + spoken announcements (\"duke frontend stopped\", \"aila httpdocs waiting for response\") when a Claude Code session in WSL stops or needs input. Google Cloud TTS with a local cache, a FIFO playback queue so announcements never overlap, and a Windows SAPI fallback.",
   "author": {
     "name": "Mike Eckert"
