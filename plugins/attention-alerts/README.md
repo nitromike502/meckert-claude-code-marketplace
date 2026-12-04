@@ -12,7 +12,7 @@ Windows toast notifications plus spoken announcements for Claude Code sessions r
 | `hooks/hooks.json` | Runs `scripts/alert.py` on `Stop` and `Notification` (async, so the session never waits on audio) |
 | `scripts/alert.py` | Filters the event, raises the toast, builds the phrase, synthesizes or loads the cached audio, queues it, and drains the queue |
 | `scripts/toast.ps1` | Windows toast (BurntToast if installed, WinRT otherwise) |
-| `scripts/play.ps1` | Plays the optional ding and then the speech WAV, or speaks the text with Windows SAPI |
+| `scripts/play.ps1` | PowerShell backup player (Windows MediaPlayer) and the Windows SAPI text fallback |
 
 **Project name.** The project name is the main repo root (resolved through `git rev-parse --git-common-dir`, so worktrees say the same name) plus its parent directory. `/home/duke/frontend/.claude/worktrees/x` → "duke frontend". `-` and `_` are read as spaces. Outside a git repo, the last two parts of `cwd` are used.
 
@@ -23,6 +23,7 @@ Windows toast notifications plus spoken announcements for Claude Code sessions r
 ## Requirements
 
 - WSL with `powershell.exe` interop and `wslpath`
+- Recommended: `ffplay` (`sudo apt install ffmpeg`) for playback through WSLg audio. Without it, PowerShell plays the audio, which adds about 1 s of startup per clip.
 - [`uv`](https://docs.astral.sh/uv/) on `PATH`. It installs `google-cloud-texttospeech` automatically on first run.
 - For Google voices: `GOOGLE_APPLICATION_CREDENTIALS` exported in your shell, pointing at a service-account key with the Cloud Text-to-Speech API enabled. For example, in `~/.bashrc`:
   ```bash
@@ -55,9 +56,16 @@ Windows toast notifications plus spoken announcements for Claude Code sessions r
   "queue_dedupe": true,
   "dedupe_window_s": 10,
   "ding_wav": "C:\\Windows\\Media\\Windows Ding.wav",
+  "lead_in_ms": 750,
+  "tail_ms": 300,
+  "player": "auto",
   "debug_payloads": false
 }
 ```
+
+- `lead_in_ms`: faint, inaudible noise played before each clip, and before the ding. Bluetooth earbuds sleep through digital silence and lose the first second or so of real audio while waking, which can swallow a short phrase entirely. Set it to `0` for wired speakers to remove the delay.
+- `tail_ms`: silence appended to each clip so the last syllable isn't cut off. Every phrase also gets a closing period, so the voice finishes the word ("stopped", not "stop").
+- `player`: `auto` plays through `ffplay` (WSL's own audio, fast and reliable on Bluetooth) when it is installed, and through PowerShell `MediaPlayer` otherwise. `powershell` forces the PowerShell player.
 
 `idle_prompt` (the generic "Claude is waiting for your input" a minute after a stop) is toasted but not spoken, because it would repeat "stopped".
 

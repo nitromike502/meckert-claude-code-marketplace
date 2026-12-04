@@ -24,9 +24,22 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# System.Media.SoundPlayer silently dropped short clips on Bluetooth output,
+# so use the Windows Media Foundation player and wait for the clip to finish.
+Add-Type -AssemblyName PresentationCore
+
 function Play-Wav([string]$Path) {
-    $player = New-Object System.Media.SoundPlayer $Path
-    try { $player.PlaySync() } finally { $player.Dispose() }
+    $player = New-Object System.Windows.Media.MediaPlayer
+    try {
+        $player.Open([Uri]$Path)
+        $deadline = (Get-Date).AddSeconds(5)
+        while (-not $player.NaturalDuration.HasTimeSpan -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 50
+        }
+        $player.Play()
+        $ms = if ($player.NaturalDuration.HasTimeSpan) { $player.NaturalDuration.TimeSpan.TotalMilliseconds } else { 3000 }
+        Start-Sleep -Milliseconds ([int]$ms + 150)
+    } finally { $player.Close() }
 }
 
 try {

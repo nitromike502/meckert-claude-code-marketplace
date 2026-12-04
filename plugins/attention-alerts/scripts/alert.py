@@ -22,14 +22,18 @@ Never breaks the session: every failure path logs and exits 0.
 from __future__ import annotations
 
 import argparse
+import array
 import fcntl
 import hashlib
+import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -69,6 +73,14 @@ DEFAULT_CONFIG: dict = {
     # Also skip a phrase the player finished within this many seconds.
     "dedupe_window_s": 10,
     "ding_wav": "C:\\Windows\\Media\\Windows Ding.wav",
+    # Faint (inaudible) noise before each clip. Bluetooth earbuds sleep through
+    # digital silence and drop the first ~1.5 s of real audio while waking up.
+    # Set to 0 for wired speakers.
+    "lead_in_ms": 750,
+    # Silence appended to each clip so players don't clip the last syllable.
+    "tail_ms": 300,
+    # "auto" = ffplay (WSLg audio) if installed, else PowerShell MediaPlayer.
+    "player": "auto",
     # Append raw hook payloads to alert.log (for diagnosing new event types).
     "debug_payloads": False,
 }
@@ -186,8 +198,33 @@ def show_toast(title: str, body: str) -> None:
 # --------------------------------------------------------------------------- #
 # Speech synthesis (Google Cloud TTS, cached)
 # --------------------------------------------------------------------------- #
-def synthesize(text: str, voice: str, speed: float) -> Path | None:
-    key = hashlib.sha1(f"{voice}|{speed:.2f}|{text}".encode()).hexdigest()
+def pad(wav_bytes: bytes, lead_in_ms: int, tail_ms: int) -> bytes:
+    """Prefix faint noise (wakes Bluetooth output) and append silence (no clipped ending)."""
+    if lead_in_ms <= 0 and tail_ms <= 0:
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes)) as r:
+            params, frames = r.getparams(), r.readframes(r.getnframes())
+        if params.sampwidth != 2:
+            return wav_bytes
+        rng = random.Random(0)
+        lead = array.array("h", (rng.randint(-40, 40) for _ in range(
+            int(params.framerate * max(lead_in_ms, 0) / 1000) * params.nchannels))).tobytes()
+        silence = b"\0" * (int(params.framerate * max(tail_ms, 0) / 1000) * params.sampwidth * params.nchannels)
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setparams(params)
+            w.writeframes(lead + frames + silence)
+        return out.getvalue()
+    except (wave.Error, EOFError):
+        return wav_bytes
+
+
+def synthesize(text: str, voice: str, speed: float, lead_in_ms: int = 750, tail_ms: int = 300) -> Path | None:
+    # A closing period makes the voice finish the last word ("stopped", not "stop").
+    if text and text[-1] not in ".!?":
+        text += "."
+    key = hashlib.sha1(f"{voice}|{speed:.2f}|{lead_in_ms}|{tail_ms}|{text}".encode()).hexdigest()
     wav = CACHE_DIR / f"{key}.wav"
     if wav.exists() and wav.stat().st_size > 0:
         log(f"cache hit: {text!r}")
@@ -213,7 +250,7 @@ def synthesize(text: str, voice: str, speed: float) -> Path | None:
         )
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         tmp = wav.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_bytes(response.audio_content)
+        tmp.write_bytes(pad(response.audio_content, lead_in_ms, tail_ms))
         tmp.replace(wav)
         log(f"synthesized: {text!r} ({voice} @ {speed})")
         return wav
@@ -240,7 +277,60 @@ def pending() -> list[Path]:
         return []
 
 
-def play(entry: dict) -> None:
+def ffplay(path: str) -> bool:
+    exe = shutil.which("ffplay")
+    if not exe:
+        return False
+    try:
+        out = subprocess.run(
+            [exe, "-nodisp", "-autoexit", "-loglevel", "error", path],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
+        if out.returncode != 0:
+            log(f"ffplay exit {out.returncode}: {out.stderr.strip()[:300]}")
+        return out.returncode == 0
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"ffplay failed: {e}")
+        return False
+
+
+def linux_path(win: str) -> str | None:
+    try:
+        out = subprocess.run(["wslpath", "-u", win], capture_output=True, text=True, timeout=5)
+        return out.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def padded_ding(win: str, lead_in_ms: int) -> str | None:
+    """Cached copy of the ding with the same wake-up lead-in as speech clips."""
+    src = linux_path(win)
+    if not src or not os.path.exists(src):
+        return None
+    dst = CACHE_DIR / f"ding-{hashlib.sha1(f'{src}|{lead_in_ms}'.encode()).hexdigest()[:12]}.wav"
+    if not dst.exists():
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(pad(Path(src).read_bytes(), lead_in_ms, 0))
+        except OSError:
+            return src
+    return str(dst)
+
+
+def play(entry: dict, player: str = "auto") -> None:
+    wav = entry.get("wav")
+    if player in ("auto", "ffplay") and wav and os.path.exists(wav) and shutil.which("ffplay"):
+        ding = padded_ding(entry["ding"], int(entry.get("lead_in_ms", 0))) if entry.get("ding") else None
+        if ding:
+            ffplay(ding)
+        if ffplay(wav):
+            return
+        log("ffplay failed; falling back to PowerShell")
+        entry = {**entry, "ding": None}
+    play_powershell(entry)
+
+
+def play_powershell(entry: dict) -> None:
     ps, script = powershell(), win_path(SCRIPT_DIR / "play.ps1")
     if not ps or not script:
         log("powershell.exe or play.ps1 unavailable; skipping playback")
@@ -303,7 +393,7 @@ def drain(cfg: dict) -> None:
                         except (OSError, ValueError):
                             pass
                 log(f"playing: {entry.get('text')!r}")
-                play(entry)
+                play(entry, str(cfg.get("player", "auto")))
                 recent[text] = time.time()
             fcntl.flock(lock, fcntl.LOCK_UN)
         # An entry enqueued while we were releasing would otherwise be stranded.
@@ -372,13 +462,14 @@ def main() -> None:
     speed = min(2.0, max(0.25, option("speed", 1.35)))
     text = cfg["phrases"].get(kind, "{project}").format(project=project)
 
-    wav = synthesize(text, voice, speed)
+    wav = synthesize(text, voice, speed, int(cfg.get("lead_in_ms", 750)), int(cfg.get("tail_ms", 300)))
     enqueue({
         "t": time.time(),
         "text": text,
         "wav": str(wav) if wav else None,
         "ding": cfg.get("ding_wav") if option("stop_ding", False) else None,
         "sapi_rate": max(-10, min(10, round((speed - 1.0) * 10))),
+        "lead_in_ms": int(cfg.get("lead_in_ms", 750)),
     })
     drain(cfg)
 
