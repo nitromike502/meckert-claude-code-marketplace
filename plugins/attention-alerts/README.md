@@ -1,57 +1,102 @@
 # attention-alerts
 
-Windows toast notifications plus spoken announcements for Claude Code sessions running in WSL, so you know *which* session needs you without looking:
+Windows toast notifications plus spoken announcements for Claude Code sessions running in WSL, so you know *which* session needs you without looking at the screen.
 
-- **"duke frontend stopped"** when a session finishes its turn (`Stop`)
-- **"aila httpdocs waiting for response"** when a session needs permission, plan approval, or input (`Notification`)
+- **"duke frontend stopped"** when a session finishes its turn
+- **"A. La waiting for response"** when a session needs a permission, a plan approval, or an answer to a question
 
-## How it works
+## Contents
 
-| Piece | What it does |
-|---|---|
-| `hooks/hooks.json` | Runs `scripts/alert.py` on `Stop` and `Notification` (async, so the session never waits on audio) |
-| `scripts/alert.py` | Filters the event, raises the toast, builds the phrase, synthesizes or loads the cached audio, queues it, and drains the queue |
-| `scripts/toast.ps1` | Windows toast (BurntToast if installed, WinRT otherwise) |
-| `scripts/play.ps1` | PowerShell backup player (Windows MediaPlayer) and the Windows SAPI text fallback |
+- [What gets announced](#what-gets-announced)
+- [Spoken names](#spoken-names)
+- [Settings](#settings)
+- [Muting](#muting)
+- [Requirements](#requirements)
+- [How it works](#how-it-works)
+- [Files and locations](#files-and-locations)
+- [Troubleshooting](#troubleshooting)
 
-**Project name.** The project name is the main repo root (resolved through `git rev-parse --git-common-dir`, so worktrees say the same name) plus its parent directory. `/home/duke/frontend/.claude/worktrees/x` → "duke frontend". `-` and `_` are read as spaces. Outside a git repo, the last two parts of `cwd` are used.
+## What gets announced
 
-**Audio.** Audio comes from Google Cloud Text-to-Speech, cached as one WAV per voice, speed and phrase. Each phrase costs one API call ever. If Google fails (no credentials, network, auth), Windows SAPI speaks the phrase instead.
-
-**Queue.** Announcements go into a spool directory and a single player process plays them oldest-first, so sessions that stop together are announced one after another, never on top of each other. Stale entries (older than 60 s by default) are dropped. A phrase that is already queued, or was played within the last 10 s, plays only once.
-
-## Requirements
-
-- WSL with `powershell.exe` interop and `wslpath`
-- Recommended: `ffplay` (`sudo apt install ffmpeg`) for playback through WSLg audio. Without it, PowerShell plays the audio, which adds about 1 s of startup per clip.
-- [`uv`](https://docs.astral.sh/uv/) on `PATH`. It installs `google-cloud-texttospeech` automatically on first run.
-- For Google voices: `GOOGLE_APPLICATION_CREDENTIALS` exported in your shell, pointing at a service-account key with the Cloud Text-to-Speech API enabled. For example, in `~/.bashrc`:
-  ```bash
-  export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/gcloud-tts/tts-service.json"
-  ```
-  Hooks inherit Claude Code's environment, so the variable must be set where Claude Code is launched. A WSL terminal that reads `.bashrc` works; the desktop app or an IDE may not have it. Without it, SAPI is used.
-
-## Configuration
-
-**Common settings** are edited through `/plugin` (plugin options):
-
-| Option | Default | Notes |
+| Claude Code event | Spoken | Toast |
 |---|---|---|
-| `speech_enabled` | `true` | Spoken announcements on or off |
-| `toast_enabled` | `true` | Windows toasts on or off |
-| `stop_ding` | `false` | Play the Windows Ding before each announcement |
-| `voice` | `en-US-Chirp3-HD-Leda` | Any Google TTS voice name |
-| `speed` | `1.35` | 0.25–2.0. Changing the voice or speed regenerates the audio automatically |
+| `Stop`: the session finished its turn | "{project} stopped" | No (set `toast_on_stop` to enable) |
+| `Notification` / `permission_prompt`: a tool permission, a plan approval, or an `AskUserQuestion` question | "{project} waiting for response" | Yes |
+| `Notification` / `elicitation_dialog`: an MCP server asks for input | "{project} waiting for response" | Yes |
+| `Notification` / `agent_needs_input`: a background agent needs input | "{project} waiting for response" | Yes |
+| `Notification` / `idle_prompt`: the generic "Claude is waiting for your input", about a minute after a stop | Not spoken (it would repeat "stopped") | Yes |
+| Anything else (`auth_success`, `agent_completed`, …) | No | No |
 
-**Advanced settings** live in `~/.claude/plugins/data/<plugin-id>/config.json`, which is created with defaults on the first run and kept across plugin updates:
+Both columns can be changed: see `waiting_types`, `toast_types` and `toast_on_stop` under [Settings](#settings).
+
+## Spoken names
+
+By default `{project}` is built from the session's directory. The plugin finds the main repo root, then takes the repo directory and its parent:
+
+| Session directory | Spoken as |
+|---|---|
+| `/home/duke/frontend` | "duke frontend" |
+| `/home/duke/frontend/apps/web` (a subdirectory) | "duke frontend" |
+| `/home/duke/frontend/.claude/worktrees/x` (a git worktree) | "duke frontend" |
+| `/home/duke/dev-machine` | "duke dev machine" (`-` and `_` are read as spaces) |
+| `/tmp/scratch/notes` (not a git repo) | "scratch notes" (the last two parts of the path) |
+
+### Renaming projects with `names`
+
+Some names don't read well aloud: "aila httpdocs" comes out as "A I L A H T T P docs". Add a `names` map to `config.json` (see [Files and locations](#files-and-locations)) to say something else:
+
+```json
+{
+  "names": {
+    "/home/aila/httpdocs": "A. La",
+    "/home/duke/httpdocs": "Duke API",
+    "~/personal": "personal"
+  }
+}
+```
+
+That gives "A. La stopped" and "Duke API waiting for response".
+
+How keys are matched:
+
+- **A directory key** (starts with `/` or `~`) applies to that directory and everything under it, including subdirectories and git worktrees of that repo. When several keys match, the longest (most specific) one wins, so `/home/duke` can set a fallback and `/home/duke/httpdocs` can override it.
+- **A name key** (anything else) matches the generated name exactly, e.g. `"duke dev machine": "dev box"`. Directory keys are checked first.
+- **No match:** directories not in the map keep their generated name.
+
+Tips:
+
+- **Spell names the way they should sound.** The value is spoken, not displayed, so phonetic spellings and punctuation work: `"A. La"` says the letter A, a short pause, then "la". If a word comes out wrong, try splitting it, adding a period for a pause, spacing out letters (`"A P I"`), or a phonetic spelling.
+- **Toasts are unchanged.** Names change speech only. Toast titles keep the real folder names ("aila httpdocs") so they stay accurate on screen.
+- **Changes apply on the next announcement.** `config.json` is read on every event. The first time a new phrase is spoken it's synthesized once (one Google API call), then cached.
+- **The older `aliases` key still works.** It's an earlier name for the same map, keyed by generated name; `names` wins if both list the same key.
+
+## Settings
+
+### Plugin options (`/plugin`)
+
+The common settings are plugin options. Change them through `/plugin`, select attention-alerts, then configure.
+
+| Option | Default | What it does |
+|---|---|---|
+| `speech_enabled` | `true` | Speak announcements |
+| `toast_enabled` | `true` | Show Windows toasts |
+| `stop_ding` | `false` | Play the Windows Ding before each spoken announcement |
+| `voice` | `en-US-Chirp3-HD-Leda` | Google Cloud TTS voice. Other Chirp 3 HD voices include `Kore`, `Aoede`, `Sulafat` (female) and `Charon`, `Puck`, `Fenrir` (male): swap the last part of the name |
+| `speed` | `1.35` | Speaking rate, 0.25–2.0 (1.0 is normal) |
+
+Changing the voice or speed regenerates the audio automatically: the cache is keyed by voice, speed and text.
+
+### Advanced settings (`config.json`)
+
+Everything else lives in `config.json` in the plugin's data directory (see [Files and locations](#files-and-locations)). The file is created with these defaults on the first announcement. You only need to keep the keys you change; missing keys fall back to the defaults.
 
 ```json
 {
   "phrases": { "stop": "{project} stopped", "waiting": "{project} waiting for response" },
+  "names": {},
   "waiting_types": ["permission_prompt", "elicitation_dialog", "agent_needs_input"],
   "toast_types": ["permission_prompt", "idle_prompt", "elicitation_dialog", "elicitation_complete", "elicitation_response", "agent_needs_input"],
   "toast_on_stop": false,
-  "aliases": { "meckert personal": "personal" },
   "queue_max_age_s": 60,
   "queue_dedupe": true,
   "dedupe_window_s": 10,
@@ -63,26 +108,101 @@ Windows toast notifications plus spoken announcements for Claude Code sessions r
 }
 ```
 
-- `lead_in_ms`: faint, inaudible noise played before each clip, and before the ding. Bluetooth earbuds sleep through digital silence and lose the first second or so of real audio while waking, which can swallow a short phrase entirely. Set it to `0` for wired speakers to remove the delay.
-- `tail_ms`: silence appended to each clip so the last syllable isn't cut off. Every phrase also gets a closing period, so the voice finishes the word ("stopped", not "stop").
-- `player`: `auto` plays through `ffplay` (WSL's own audio, fast and reliable on Bluetooth) when it is installed, and through PowerShell `MediaPlayer` otherwise. `powershell` forces the PowerShell player.
+| Key | What it does |
+|---|---|
+| `phrases` | The two spoken templates. `{project}` is replaced by the spoken name. A closing period is added automatically so the voice finishes the last word |
+| `names` | Spoken-name overrides; see [Spoken names](#spoken-names) |
+| `waiting_types` | Notification types spoken as "waiting for response" |
+| `toast_types` | Notification types that raise a toast |
+| `toast_on_stop` | Also toast on `Stop` ("Claude Code - finished") |
+| `queue_max_age_s` | Drop announcements that waited longer than this in the queue, rather than announcing something old |
+| `queue_dedupe` | Play a phrase once if it is queued twice, or queued again within `dedupe_window_s` of playing |
+| `dedupe_window_s` | Seconds after playing during which the same phrase is skipped |
+| `ding_wav` | Windows path of the sound used by `stop_ding` |
+| `lead_in_ms` | Faint, inaudible noise before each clip and the ding. Bluetooth earbuds sleep through silence and drop about the first second of real audio while waking, which can swallow a short phrase entirely. Use `0` for wired speakers |
+| `tail_ms` | Silence after each clip so the final syllable isn't cut off |
+| `player` | `auto` uses `ffplay` (WSL audio) when installed, otherwise PowerShell `MediaPlayer`. `powershell` forces PowerShell |
+| `debug_payloads` | Log every raw hook payload to `alert.log`, useful for finding new notification types |
 
-`idle_prompt` (the generic "Claude is waiting for your input" a minute after a stop) is toasted but not spoken, because it would repeat "stopped".
+Changing `phrases`, `lead_in_ms` or `tail_ms` also regenerates the cached audio.
 
 ## Muting
 
-Any of these silences speech; toasts still follow `toast_enabled`:
+Any of these silences speech. Toasts still follow `toast_enabled`.
 
-- Set `speech_enabled` to `false` in `/plugin`
-- `touch ~/.claude/plugins/data/<plugin-id>/muted` (remove the file to unmute)
-- `CLAUDE_TTS_MUTE=1` in the environment Claude Code runs with (useful for headless or agent-team runs)
+| Method | Scope |
+|---|---|
+| Set `speech_enabled` to `false` in `/plugin` | Everywhere, until switched back |
+| `touch <data-dir>/muted` (delete the file to unmute) | Everywhere, instantly; handy for meetings |
+| `CLAUDE_TTS_MUTE=1` in the environment Claude Code starts with | Only those sessions, e.g. headless or agent-team runs |
+
+## Requirements
+
+- **WSL with Windows interop:** `powershell.exe` and `wslpath`, for toasts and the backup player.
+- **[`uv`](https://docs.astral.sh/uv/) on `PATH`.** The hook runs `alert.py` with `uv run --script`, which installs `google-cloud-texttospeech` automatically on first use.
+- **Recommended: `ffplay`** (`sudo apt install ffmpeg`). It plays through WSLg audio, which is faster and more reliable than PowerShell (no ~1 s startup per clip).
+- **For Google voices: `GOOGLE_APPLICATION_CREDENTIALS`.** It must point at a service-account key with the Cloud Text-to-Speech API enabled, for example in `~/.bashrc`:
+  ```bash
+  export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/gcloud-tts/tts-service.json"
+  ```
+  Hooks inherit Claude Code's environment, so the variable must be set where Claude Code is launched. A WSL terminal that reads `.bashrc` works; the desktop app or an IDE may not have it. Sessions started before the variable was set or changed keep the old value until restarted. Without working credentials, Windows' built-in voice (SAPI) speaks instead.
+
+Cost: Chirp 3 HD is billed per character, and each distinct phrase is synthesized only once, so ongoing cost is effectively zero.
+
+## How it works
+
+1. **Hook.** `hooks/hooks.json` runs `scripts/alert.py` on `Stop` and `Notification`. The hooks are `async`, so the session never waits on audio.
+2. **Filter.** The event and notification type decide whether to speak, toast, both, or neither (see [What gets announced](#what-gets-announced)).
+3. **Toast.** `scripts/toast.ps1` is launched without waiting (BurntToast if installed, the WinRT toast API otherwise).
+4. **Name.** The repo root comes from `git rev-parse --git-common-dir` (worktree-aware); the generated name and the `names` map then produce the spoken name.
+5. **Audio.** The phrase is looked up in the cache. On a miss it's synthesized by Google Cloud TTS as WAV, padded with the lead-in and tail, and cached. If Google fails, the entry carries text only and is spoken by Windows SAPI.
+6. **Queue.** The entry is written atomically to `queue/`. The process then tries a non-blocking lock on `player.lock`:
+   - If another process holds the lock, this one exits; the holder will play its entry.
+   - If it gets the lock, it plays entries oldest-first until the queue is empty, then checks once more after releasing the lock so nothing is stranded.
+
+   Announcements therefore never overlap, even when several sessions stop at the same moment.
+7. **Play.** Playback uses `ffplay`, or `scripts/play.ps1` (Windows `MediaPlayer`, or SAPI for text-only entries).
+
+Every failure path logs to `alert.log` and exits 0, so a broken alert can never interrupt a Claude Code session.
+
+## Files and locations
+
+**Plugin files** (replaced on every plugin update; don't edit them for configuration):
+
+| File | Purpose |
+|---|---|
+| `.claude-plugin/plugin.json` | Manifest and the `/plugin` options |
+| `hooks/hooks.json` | `Stop` and `Notification` hooks |
+| `scripts/alert.py` | Everything described in [How it works](#how-it-works) |
+| `scripts/toast.ps1` | Windows toast |
+| `scripts/play.ps1` | Backup player and SAPI fallback |
+
+**Data directory**, kept across plugin updates: `~/.claude/plugins/data/<plugin-id>/`. To find it, run `ls -d ~/.claude/plugins/data/*attention*`.
+
+| Path | Purpose |
+|---|---|
+| `config.json` | Advanced settings, including `names` |
+| `cache/` | Synthesized WAVs, one per voice, speed, padding and phrase. Safe to delete; they're rebuilt on demand |
+| `queue/` | Pending announcements (normally empty) |
+| `player.lock` | Ensures a single player at a time |
+| `alert.log` | Activity and errors (rotated at 512 KB) |
+| `muted` | Present = speech muted |
 
 ## Troubleshooting
 
-- **Log:** `~/.claude/plugins/data/<plugin-id>/alert.log` records cache hits, synthesis, fallbacks, queue drops and playback errors.
-- **Unknown event types:** set `"debug_payloads": true` to log raw hook payloads.
-- **Manual test** (from the plugin directory):
-  ```bash
-  echo '{"hook_event_name":"Stop","cwd":"'"$PWD"'"}' | uv run --script scripts/alert.py
-  ```
-- **Clear the cache** by removing `cache/` in the data directory.
+| Symptom | Check |
+|---|---|
+| Nothing is spoken | `alert.log` in the data directory. No entries at all means the hook isn't running: is the plugin enabled? Is `uv` on `PATH`? |
+| The Windows voice speaks instead of the Google voice | `alert.log` shows `GOOGLE_APPLICATION_CREDENTIALS not set` or `Google TTS failed`. Check the variable in the environment Claude Code started from, then restart the session |
+| The start of a phrase is cut off, or a short phrase disappears (Bluetooth) | Raise `lead_in_ms`, e.g. to 1000–1500 |
+| The last word is clipped | Raise `tail_ms` |
+| Wrong project name | Add an entry to `names` |
+| A notification type isn't announced | Set `debug_payloads: true`, trigger it, find its `notification_type` in `alert.log`, and add it to `waiting_types` |
+
+**Manual test**, from the plugin directory:
+
+```bash
+echo '{"hook_event_name":"Stop","cwd":"/home/duke/frontend"}' | uv run --script scripts/alert.py
+```
+
+To test against a throwaway data directory, prefix the command with `CLAUDE_PLUGIN_DATA=/tmp/aa-test`.

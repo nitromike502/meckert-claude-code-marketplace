@@ -66,8 +66,10 @@ DEFAULT_CONFIG: dict = {
         "agent_needs_input",
     ],
     "toast_on_stop": False,
-    # Spoken-name overrides, keyed by the generated name: {"meckert personal": "personal"}
-    "aliases": {},
+    # Spoken-name overrides. Key by directory (covers everything under it, worktrees
+    # included; "~" allowed) or by the generated name. Speech only; toasts keep the
+    # real folder names. {"/home/aila/httpdocs": "A. La", "meckert personal": "personal"}
+    "names": {},
     "queue_max_age_s": 60,
     "queue_dedupe": True,
     # Also skip a phrase the player finished within this many seconds.
@@ -143,7 +145,8 @@ def option(name: str, default):
 # --------------------------------------------------------------------------- #
 # Project name
 # --------------------------------------------------------------------------- #
-def project_name(cwd: str, aliases: dict) -> str:
+def repo_root(cwd: str) -> Path:
+    """Main repo root for cwd (worktree-aware), or cwd itself outside git."""
     root: Path | None = None
     if cwd and os.path.isdir(cwd):
         try:
@@ -156,11 +159,30 @@ def project_name(cwd: str, aliases: dict) -> str:
                 root = Path(out.stdout.strip()).parent
         except (OSError, subprocess.SubprocessError):
             pass
-    path = root or Path(cwd or os.getcwd())
-    parts = [p for p in path.parts if p not in ("/", "")]
+    return root or Path(cwd or os.getcwd())
+
+
+def generated_name(root: Path) -> str:
+    """Parent + repo directory, e.g. /home/duke/frontend -> "duke frontend"."""
+    parts = [p for p in root.parts if p not in ("/", "")]
     name = " ".join(parts[-2:]) if parts else "Claude"
-    name = name.replace("-", " ").replace("_", " ").strip()
-    return aliases.get(name, name)
+    return name.replace("-", " ").replace("_", " ").strip()
+
+
+def spoken_name(cwd: str, root: Path, generated: str, names: dict) -> str:
+    """Apply the `names` map: longest matching directory key wins, then a generated-name key."""
+    best, best_len = None, -1
+    for key, value in names.items():
+        if not key.startswith(("/", "~")):
+            continue
+        base = os.path.normpath(os.path.expanduser(key))
+        for path in (str(root), os.path.normpath(cwd) if cwd else ""):
+            if path == base or path.startswith(base + os.sep):
+                if len(base) > best_len:
+                    best, best_len = value, len(base)
+    if best is not None:
+        return best
+    return names.get(generated, generated)
 
 
 # --------------------------------------------------------------------------- #
@@ -439,7 +461,9 @@ def main() -> None:
     if not kind and not want_toast:
         return
 
-    project = project_name(payload.get("cwd", ""), cfg.get("aliases") or {})
+    cwd = payload.get("cwd", "")
+    root = repo_root(cwd)
+    project = generated_name(root)
 
     if want_toast:
         if event == "Stop":
@@ -460,7 +484,9 @@ def main() -> None:
 
     voice = option("voice", "en-US-Chirp3-HD-Leda")
     speed = min(2.0, max(0.25, option("speed", 1.35)))
-    text = cfg["phrases"].get(kind, "{project}").format(project=project)
+    names = {**(cfg.get("aliases") or {}), **(cfg.get("names") or {})}  # "aliases" = old key
+    spoken = spoken_name(cwd, root, project, names)
+    text = cfg["phrases"].get(kind, "{project}").format(project=spoken)
 
     wav = synthesize(text, voice, speed, int(cfg.get("lead_in_ms", 750)), int(cfg.get("tail_ms", 300)))
     enqueue({
