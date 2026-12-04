@@ -1,0 +1,44 @@
+{
+  "name": "attention-alerts",
+  "version": "1.0.0",
+  "description": "Windows toast + spoken announcements (\"duke frontend stopped\", \"aila httpdocs waiting for response\") when a Claude Code session in WSL stops or needs input. Google Cloud TTS with a local cache, a FIFO playback queue so announcements never overlap, and a Windows SAPI fallback.",
+  "author": {
+    "name": "Mike Eckert"
+  },
+  "license": "MIT",
+  "keywords": ["notifications", "tts", "wsl", "windows", "toast"],
+  "userConfig": {
+    "speech_enabled": {
+      "type": "boolean",
+      "title": "Speak announcements",
+      "description": "Speak \"{project} stopped\" / \"{project} waiting for response\".",
+      "default": true
+    },
+    "toast_enabled": {
+      "type": "boolean",
+      "title": "Show Windows toast",
+      "description": "Raise a Windows toast notification for the same events.",
+      "default": true
+    },
+    "stop_ding": {
+      "type": "boolean",
+      "title": "Ding before speech",
+      "description": "Play the Windows Ding sound before each spoken announcement.",
+      "default": false
+    },
+    "voice": {
+      "type": "string",
+      "title": "Google TTS voice",
+      "description": "Google Cloud Text-to-Speech voice name, e.g. en-US-Chirp3-HD-Leda.",
+      "default": "en-US-Chirp3-HD-Leda"
+    },
+    "speed": {
+      "type": "number",
+      "title": "Speaking rate",
+      "description": "Speaking rate from 0.25 to 2.0 (1.0 is normal).",
+      "default": 1.35,
+      "min": 0.25,
+      "max": 2.0
+    }
+  }
+}

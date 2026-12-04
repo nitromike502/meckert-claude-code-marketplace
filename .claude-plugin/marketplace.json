@@ -44,6 +44,14 @@
       "source": "./plugins/docs-management",
       "category": "documentation",
       "tags": ["documentation", "diataxis", "technical-writing", "tutorials", "how-to-guides", "reference", "architecture", "standards"]
+    },
+    {
+      "name": "attention-alerts",
+      "version": "1.0.0",
+      "description": "Windows toast + spoken announcements (\"duke frontend stopped\") when a Claude Code session in WSL stops or needs input. Google TTS with a local cache, a FIFO playback queue, and a SAPI fallback.",
+      "source": "./plugins/attention-alerts",
+      "category": "workflow",
+      "tags": ["notifications", "tts", "wsl", "windows"]
     }
   ]
 }
