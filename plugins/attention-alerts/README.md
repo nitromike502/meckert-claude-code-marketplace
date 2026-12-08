@@ -4,6 +4,7 @@ Windows toast notifications plus spoken announcements for Claude Code sessions r
 
 - **"duke frontend stopped"** when a session finishes its turn
 - **"A. La waiting for response"** when a session needs a permission, a plan approval, or an answer to a question
+- **Silence while you're on a call**: no speech while Meet, Teams, Slack, Zoom or any other app has your microphone open
 
 ## Contents
 
@@ -12,6 +13,7 @@ Windows toast notifications plus spoken announcements for Claude Code sessions r
 - [Agent speech: the `speak` skill](#agent-speech-the-speak-skill)
 - [Settings](#settings)
 - [Muting](#muting)
+- [Call detection](#call-detection)
 - [Requirements](#requirements)
 - [How it works](#how-it-works)
 - [Files and locations](#files-and-locations)
@@ -153,7 +155,9 @@ Everything else lives in `config.json` in the plugin's data directory (see [File
   "lead_in_ms": 750,
   "tail_ms": 300,
   "player": "auto",
-  "debug_payloads": false
+  "debug_payloads": false,
+  "mute_during_calls": true,
+  "call_ignore_apps": []
 }
 ```
 
@@ -174,6 +178,8 @@ Everything else lives in `config.json` in the plugin's data directory (see [File
 | `tail_ms` | Silence after each clip so the final syllable isn't cut off |
 | `player` | `auto` uses `ffplay` (WSL audio) when installed, otherwise PowerShell `MediaPlayer`. `powershell` forces PowerShell |
 | `debug_payloads` | Log every raw hook payload to `alert.log`, useful for finding new notification types |
+| `mute_during_calls` | Stay silent while any app has the microphone open; see [Call detection](#call-detection) |
+| `call_ignore_apps` | Process names (without `.exe`, any case) whose microphone use isn't a call, e.g. `["Wispr Flow"]` for a dictation tool |
 
 Changing `phrases`, `lead_in_ms` or `tail_ms` also regenerates the cached audio.
 
@@ -186,6 +192,25 @@ Any of these silences speech. Toasts still follow `toast_enabled`.
 | Set `speech_enabled` to `false` in `/plugin` | Everywhere, until switched back |
 | `touch <data-dir>/muted` (delete the file to unmute) | Everywhere, instantly; handy for meetings |
 | `CLAUDE_TTS_MUTE=1` in the environment Claude Code starts with | Only those sessions, e.g. headless or agent-team runs |
+| Being on a call | Automatic while any app has the microphone open; see [Call detection](#call-detection) |
+
+## Call detection
+
+Speech is skipped while you're on a call. Toasts still appear.
+
+**How it's detected.** Windows Core Audio is asked which processes hold an *active capture session* on any input device. Any app with the microphone open counts, so Google Meet and Teams in a browser, the Slack desktop app (huddles), Zoom and others are all covered without per-app rules. Verified with Teams in Chrome: the session stays active while you're muted and is released within seconds of hanging up. The check takes about 0.1 s and runs twice: before an announcement is queued, and again just before it plays, so a phrase queued a moment before a call starts is dropped too. Skipped phrases are not replayed after the call; `alert.log` records each one as `skipped, on a call (<app>)`.
+
+**Why not the registry?** The usual approach reads `CapabilityAccessManager\ConsentStore\microphone` (`LastUsedTimeStop = 0` means "in use"). Recent Windows 11 builds store that history in a protected database instead (the keys show `PersistedInDatabase = 1`), so the registry values stop updating. The Core Audio query reads live state directly.
+
+**The helper.** `scripts/micusers.cs` is a small C# program. On first use it's compiled with the .NET Framework `csc.exe` that ships with Windows, into `bin/` in the data directory, and rebuilt automatically when the source changes. You can run it yourself to see what's holding the microphone:
+
+```bash
+~/.claude/plugins/data/attention-alerts-local-marketplace/bin/micusers-*.exe
+```
+
+**False positives.** Anything else that keeps the microphone open also silences speech: dictation tools, voice-activated assistants, a browser tab that's still recording. Add the process name to `call_ignore_apps`. A browser counts as one process, so a non-call tab using the microphone in Chrome can't be told apart from a Meet tab.
+
+**Failure.** If the helper can't be built or run, detection is skipped and speech goes ahead as before (logged in `alert.log`). Set `mute_during_calls` to `false` to turn detection off.
 
 ## Requirements
 
@@ -228,6 +253,7 @@ Every failure path logs to `alert.log` and exits 0, so a broken alert can never 
 | `scripts/toast.ps1` | Windows toast |
 | `scripts/play.ps1` | Backup player and SAPI fallback |
 | `scripts/say` | Speak a message (used by the `speak` skill) |
+| `scripts/micusers.cs` | Lists processes with the microphone open (call detection) |
 | `skills/speak/SKILL.md` | When and how the agent speaks |
 
 **Data directory**, kept across plugin updates: `~/.claude/plugins/data/<plugin-id>/`. To find it, run `ls -d ~/.claude/plugins/data/*attention*`.
@@ -235,6 +261,7 @@ Every failure path logs to `alert.log` and exits 0, so a broken alert can never 
 | Path | Purpose |
 |---|---|
 | `config.json` | Advanced settings, including `names` |
+| `bin/` | The compiled call-detection helper. Safe to delete; it's rebuilt on demand |
 | `cache/` | Synthesized WAVs, one per voice, speed, padding and phrase. Safe to delete; they're rebuilt on demand |
 | `queue/` | Pending announcements (normally empty) |
 | `player.lock` | Ensures a single player at a time |
@@ -250,6 +277,8 @@ Every failure path logs to `alert.log` and exits 0, so a broken alert can never 
 | The start of a phrase is cut off, or a short phrase disappears (Bluetooth) | Raise `lead_in_ms`, e.g. to 1000–1500 |
 | The last word is clipped | Raise `tail_ms` |
 | Wrong project name | Add an entry to `names` |
+| Silent when not on a call | `alert.log` shows `skipped, on a call (<app>)`. Run the helper (see [Call detection](#call-detection)) to see what holds the microphone, then add it to `call_ignore_apps` |
+| Speaks during a call | Run the helper during the call. If the call app isn't listed, it doesn't keep the microphone open (e.g. a listen-only webinar). Use the `muted` file for those |
 | The agent doesn't speak when asked | Ask with one of the trigger phrases. If you get a permission prompt instead, add the [permission rule](#permission-rule) |
 | A notification type isn't announced | Set `debug_payloads: true`, trigger it, find its `notification_type` in `alert.log`, and add it to `waiting_types` |
 

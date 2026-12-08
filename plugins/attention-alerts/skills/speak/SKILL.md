@@ -43,7 +43,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/say "Done. All 42 tests pass and the branch is pus
 - It queues the message and returns immediately; playback continues in the background. Don't wait or sleep for it.
 - Keep the message free of double quotes, backticks, and dollar signs. Apostrophes are fine.
 - Run it from the session's working directory (the default), so the right project name is spoken.
-- The output `Queued for speech: …` means success. `Speech is muted` means the user has muted it: don't retry, just continue.
+- The output `Queued for speech: …` means success. `Speech is muted` means the user has muted it, and `The user is on a call` means they're in a meeting: in both cases don't retry, just continue.
 - Then write the normal final reply in the chat as usual. The spoken message is in addition to it, not a replacement.
 
 The plugin's own "{project} stopped" announcement still plays after the message when the turn ends; that's expected.

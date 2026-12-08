@@ -68,6 +68,8 @@ QUEUE_DIR = DATA_DIR / "queue"
 LOCK_PATH = DATA_DIR / "player.lock"
 LOG_PATH = DATA_DIR / "alert.log"
 MUTE_PATH = DATA_DIR / "muted"
+BIN_DIR = DATA_DIR / "bin"
+CSC = "/mnt/c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 LOG_MAX_BYTES = 512 * 1024
 
 DEFAULT_CONFIG: dict = {
@@ -112,6 +114,12 @@ DEFAULT_CONFIG: dict = {
     "player": "auto",
     # Append raw hook payloads to alert.log (for diagnosing new event types).
     "debug_payloads": False,
+    # Stay silent while any app holds an active microphone session (a call in Meet,
+    # Teams, Slack, Zoom, ...). Toasts are unaffected.
+    "mute_during_calls": True,
+    # Process names (case-insensitive, without .exe) whose microphone use is NOT a
+    # call, e.g. dictation tools: ["Wispr Flow"].
+    "call_ignore_apps": [],
 }
 
 TOAST_TITLES = {
@@ -242,6 +250,84 @@ def show_toast(title: str, body: str) -> None:
         )
     except OSError as e:
         log(f"toast failed: {e}")
+
+
+# --------------------------------------------------------------------------- #
+# Call detection (active microphone sessions)
+# --------------------------------------------------------------------------- #
+def micusers_exe() -> Path | None:
+    """Compile scripts/micusers.cs once per source version with the .NET Framework
+    csc.exe that ships with Windows; the exe lives in the data dir."""
+    src = SCRIPT_DIR / "micusers.cs"
+    try:
+        digest = hashlib.sha1(src.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+    exe = BIN_DIR / f"micusers-{digest}.exe"
+    if exe.exists():
+        return exe
+    if not os.path.exists(CSC):
+        log("csc.exe not found; call detection disabled")
+        return None
+    src_win, out_win = win_path(src), win_path(exe.with_suffix(f".{os.getpid()}.tmp.exe"))
+    if not src_win or not out_win:
+        return None
+    try:
+        BIN_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = exe.with_suffix(f".{os.getpid()}.tmp.exe")
+        out = subprocess.run(
+            [CSC, "/nologo", "/optimize", "/target:exe", f"/out:{out_win}", src_win],
+            capture_output=True, text=True, timeout=60,
+        )
+        if out.returncode != 0 or not tmp.exists():
+            log(f"micusers build failed: {out.stdout.strip()[:300]}")
+            tmp.unlink(missing_ok=True)
+            return None
+        tmp.chmod(0o755)
+        tmp.replace(exe)
+        for old in BIN_DIR.glob("micusers-*.exe"):
+            if old != exe:
+                old.unlink(missing_ok=True)
+        log(f"built {exe.name}")
+        return exe
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"micusers build failed: {e}")
+        return None
+
+
+def mic_users() -> list[str] | None:
+    """Names of processes holding an active microphone session, or None if unknown."""
+    exe = micusers_exe()
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"micusers failed: {e}")
+        return None
+    if out.stderr.strip():
+        log(f"micusers: {out.stderr.strip()[:300]}")
+    names = []
+    for line in out.stdout.splitlines():
+        _, _, name = line.strip().partition("\t")
+        if name:
+            names.append(name)
+    return names
+
+
+def on_call(cfg: dict) -> str | None:
+    """The app that has the microphone open (so the user is on a call), else None.
+    Fails open: if detection doesn't work, speech goes ahead."""
+    if not cfg.get("mute_during_calls", True):
+        return None
+    users = mic_users()
+    if not users:
+        return None
+    ignore = {str(a).lower().removesuffix(".exe") for a in cfg.get("call_ignore_apps") or []}
+    for name in users:
+        if name.lower() not in ignore:
+            return name
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -442,6 +528,10 @@ def drain(cfg: dict) -> None:
                                 log(f"deduped: {entry.get('text')!r}")
                         except (OSError, ValueError):
                             pass
+                app = on_call(cfg)
+                if app:
+                    log(f"skipped, on a call ({app}): {text!r}")
+                    continue
                 log(f"playing: {entry.get('text')!r}")
                 play(entry, str(cfg.get("player", "auto")))
                 recent[text] = time.time()
@@ -508,6 +598,11 @@ def say(message: str, cwd: str, cfg: dict) -> None:
         return
     if speech_muted():
         print("Speech is muted; nothing was spoken.")
+        return
+    app = on_call(cfg)
+    if app:
+        log(f"say skipped, on a call ({app}): {message!r}")
+        print("The user is on a call; nothing was spoken.")
         return
     root = repo_root(cwd)
     project = generated_name(root)
@@ -591,6 +686,10 @@ def main() -> None:
         show_toast(f"{title} ({project})", body)
 
     if not kind or speech_muted():
+        return
+    app = on_call(cfg)
+    if app:
+        log(f"skipped, on a call ({app}): {kind}")
         return
 
     voice = option("voice", "en-US-Chirp3-HD-Leda")
